@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:video_player/video_player.dart';
 
 import '../services/friend_profile_service.dart';
+import '../services/friend_import_notice.dart';
 import '../services/gym_service.dart';
 import '../services/meal_service.dart';
 
@@ -1308,7 +1309,13 @@ class _CopyableContainerTabState extends State<_CopyableContainerTab> {
         return aName.compareTo(bName);
       });
 
+    if (!mounted) return;
     setState(() => _isAdding = true);
+    final notice = FriendImportNotice.start(
+      context,
+      'Importing ${selectedContainers.length} ${widget.titlePlural}. '
+      'You can continue using FitQuest.',
+    );
 
     try {
       final result = await _friendProfileService.importContainers(
@@ -1318,8 +1325,6 @@ class _CopyableContainerTabState extends State<_CopyableContainerTab> {
         includeExercises: mode == _CopyMode.containerAndExercises,
         destinationGymId: destinationGymId,
       );
-
-      if (!mounted) return;
 
       final message = mode == _CopyMode.containerOnly
           ? result.skippedContainers > 0
@@ -1335,24 +1340,10 @@ class _CopyableContainerTabState extends State<_CopyableContainerTab> {
                   "(${result.addedExercises} exercises)"
                   "${result.totalSkipped > 0 ? " • Skipped ${result.totalSkipped}" : ""}";
 
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          behavior: SnackBarBehavior.floating,
-          duration: const Duration(seconds: 3),
-          content: Text(message),
-        ),
-      );
-
-      _clearSelection();
+      notice.complete(message);
+      if (mounted) _clearSelection();
     } catch (e) {
-      if (!mounted) return;
-
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          behavior: SnackBarBehavior.floating,
-          content: Text('Import failed: $e'),
-        ),
-      );
+      notice.fail('Import failed: $e');
     } finally {
       if (mounted) setState(() => _isAdding = false);
     }
@@ -1783,7 +1774,13 @@ class _ExercisesTabState extends State<_ExercisesTab> {
         return aName.compareTo(bName);
       });
 
+    if (!mounted) return;
     setState(() => _isAdding = true);
+    final notice = FriendImportNotice.start(
+      context,
+      'Importing ${selectedExercises.length} exercise(s) to $targetEquipmentName. '
+      'You can continue using FitQuest.',
+    );
 
     try {
       final result = await _friendProfileService.importExercisesToEquipment(
@@ -1791,22 +1788,15 @@ class _ExercisesTabState extends State<_ExercisesTab> {
         equipmentId: targetEquipmentId,
       );
 
-      if (!mounted) return;
-
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          behavior: SnackBarBehavior.floating,
-          duration: const Duration(seconds: 3),
-          content: Text(
-            result.skippedExercises > 0
+      notice.complete(
+        result.skippedExercises > 0
                 ? "Added ${result.addedExercises} exercise(s) to "
                     "$targetEquipmentName • Skipped ${result.skippedExercises}"
-                : "Added ${result.addedExercises} exercise(s) to $targetEquipmentName",
-          ),
-        ),
+                : "Added ${result.addedExercises} exercise(s) to $targetEquipmentName"
       );
-
-      _cancelSelection();
+      if (mounted) _cancelSelection();
+    } catch (e) {
+      notice.fail('Import failed: $e');
     } finally {
       if (mounted) setState(() => _isAdding = false);
     }
@@ -1851,7 +1841,13 @@ class _ExercisesTabState extends State<_ExercisesTab> {
         return aName.compareTo(bName);
       });
 
+    if (!mounted) return;
     setState(() => _isAdding = true);
+    final notice = FriendImportNotice.start(
+      context,
+      'Importing ${selectedExercises.length} exercise(s) to $routineName. '
+      'You can continue using FitQuest.',
+    );
 
     try {
       final result = await _friendProfileService.importExercisesToRoutine(
@@ -1860,24 +1856,17 @@ class _ExercisesTabState extends State<_ExercisesTab> {
         routineId: routineId,
       );
 
-      if (!mounted) return;
-
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          behavior: SnackBarBehavior.floating,
-          duration: const Duration(seconds: 3),
-          content: Text(
-            result.skippedExercises > 0
+      notice.complete(
+        result.skippedExercises > 0
                 ? "Imported ${result.addedExercises} into $homeEquipmentName • "
                     "Linked ${result.addedRoutineLinks} into $routineName • "
                     "Skipped ${result.skippedExercises}"
                 : "Imported ${result.addedExercises} into $homeEquipmentName • "
-                    "Linked ${result.addedRoutineLinks} into $routineName",
-          ),
-        ),
+                    "Linked ${result.addedRoutineLinks} into $routineName"
       );
-
-      _cancelSelection();
+      if (mounted) _cancelSelection();
+    } catch (e) {
+      notice.fail('Import failed: $e');
     } finally {
       if (mounted) setState(() => _isAdding = false);
     }

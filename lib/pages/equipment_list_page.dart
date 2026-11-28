@@ -27,6 +27,9 @@ class EquipmentListPageState extends State<EquipmentListPage> {
   final Set<String> _selectedEquipmentIds = <String>{};
   bool isLoading = true;
   bool _isChangingGym = false;
+  static const String _demoUserId = '7925f074-be45-47c1-a54d-4476ca87f7fd';
+  bool _isResettingDemo = false;
+  bool get _isDemoUser => supabase.auth.currentUser?.id == _demoUserId;
 
   String? get _activeGymId => activeGym?['id']?.toString();
   bool get _isSelectionMode => _selectedEquipmentIds.isNotEmpty;
@@ -889,6 +892,52 @@ class EquipmentListPageState extends State<EquipmentListPage> {
 
     if (added == true && mounted) {
       await _loadPageData();
+    }
+  }
+
+  Future<void> _resetDemoData() async {
+    if (!_isDemoUser || _isResettingDemo) return;
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: const Text('Reset Demo Data?'),
+        content: const Text(
+          'Delete all demo equipment, routines, exercises and workout sessions '
+          'across every gym? Your gyms, friends and account will remain. '
+          'This cannot be undone.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dialogContext, false),
+            child: const Text('Cancel'),
+          ),
+          TextButton(
+            onPressed: () => Navigator.pop(dialogContext, true),
+            style: TextButton.styleFrom(
+              foregroundColor: Theme.of(dialogContext).colorScheme.error,
+            ),
+            child: const Text('Reset'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true || !mounted || !_isDemoUser || _isResettingDemo) return;
+    setState(() => _isResettingDemo = true);
+    try {
+      await supabase.rpc('reset_fitquest_demo_data');
+      if (!mounted) return;
+      await _loadPageData();
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Demo data reset successfully.')),
+      );
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Demo reset failed: $e')),
+      );
+    } finally {
+      if (mounted) setState(() => _isResettingDemo = false);
     }
   }
 
@@ -1887,6 +1936,24 @@ class EquipmentListPageState extends State<EquipmentListPage> {
             : Column(
                 children: [
                   _buildGymHeader(),
+                  if (_isDemoUser)
+                    Padding(
+                      padding: const EdgeInsets.fromLTRB(12, 8, 12, 0),
+                      child: OutlinedButton.icon(
+                        onPressed: _isResettingDemo ? null : _resetDemoData,
+                        style: OutlinedButton.styleFrom(
+                          foregroundColor: Theme.of(context).colorScheme.error,
+                        ),
+                        icon: _isResettingDemo
+                            ? const SizedBox(
+                                width: 16,
+                                height: 16,
+                                child: CircularProgressIndicator(strokeWidth: 2),
+                              )
+                            : const Icon(Icons.delete_outline),
+                        label: Text(_isResettingDemo ? 'Resetting...' : 'Reset Demo Data'),
+                      ),
+                    ),
                   _buildEquipmentSearchField(),
                   _buildSelectionBar(),
                   _buildKindFilterBar(), // ✅ NEW
