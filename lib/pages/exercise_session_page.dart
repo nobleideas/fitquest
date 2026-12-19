@@ -12,6 +12,7 @@ import '../services/video_upload_manager.dart';
 import '../services/session_service.dart';
 import '../services/muscle_exercise_position_service.dart';
 import '../services/workout_date_service.dart';
+import '../services/volume_explorer_service.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 
 class ExerciseSessionPage extends StatefulWidget {
@@ -53,6 +54,16 @@ class _ExerciseSessionPageState extends State<ExerciseSessionPage> {
   Map<String, int> positionByDayKey = {};
   bool _metricPreferenceLoaded = false;
 
+  // Autofill has its own frozen historical reference. The chart's selected
+  // day and its overall-best marker never change this reference.
+  HistoricalVolumeReference? _autofillReference;
+  String? _autofillContext;
+  int? _lastAutofillIndex;
+  bool _weightEdited = false;
+  bool _repsEdited = false;
+  int _volumeWeightAdjustment = 0;
+  int _volumeSetAdjustment = 0;
+
   // -------- Form video state --------
   final ImagePicker _picker = ImagePicker();
   XFile? _pickedVideo;
@@ -91,6 +102,12 @@ class _ExerciseSessionPageState extends State<ExerciseSessionPage> {
 
   void _onWorkoutDateChanged() {
     if (!mounted) return;
+    setState(() {
+      _resetAutofill();
+      _selectedChartDayKey = null;
+      _volumeWeightAdjustment = 0;
+      _volumeSetAdjustment = 0;
+    });
     _loadWorkoutHistory();
   }
 
@@ -270,6 +287,102 @@ class _ExerciseSessionPageState extends State<ExerciseSessionPage> {
   String _positionLabel(int n) => MuscleExercisePositionService.label(
       n, (widget.exercise['primary_muscle_group'] ?? '').toString());
 
+  bool get _usesWeightReps =>
+      _selectedLoadType == 'weight' && _selectedMetricType == 'reps';
+
+  String get _currentAutofillContext =>
+      '${_todayKey()}|$_selectedLoadType|$_selectedMetricType';
+
+  // Use actual set chronology, not the descending order of the API query.
+  List<Map<String, dynamic>> _chronologicalRows(
+      Iterable<Map<String, dynamic>> rows) {
+    return rows.toList()..sort((a, b) {
+      final aTime = DateTime.tryParse((a['created_at'] ?? '').toString());
+      final bTime = DateTime.tryParse((b['created_at'] ?? '').toString());
+      final comparison = aTime != null && bTime != null
+          ? aTime.compareTo(bTime)
+          : (a['created_at'] ?? '').toString().compareTo(
+              (b['created_at'] ?? '').toString());
+      return comparison != 0 ? comparison
+          : (a['id'] ?? '').toString().compareTo((b['id'] ?? '').toString());
+    });
+  }
+
+  bool _isWeightRepsRow(Map<String, dynamic> row) =>
+      (row['load_type'] ?? 'weight').toString() == 'weight' &&
+      (row['metric_type'] ?? 'reps').toString() == 'reps';
+
+  List<VolumeSet>? _toVolumeSets(
+      Iterable<Map<String, dynamic>> rows) {
+    final sets = <VolumeSet>[];
+    for (final row in _chronologicalRows(rows.where(_isWeightRepsRow))) {
+      final weight = double.tryParse('${row['weight']}');
+      final reps = double.tryParse('${row['metric_value'] ?? row['reps']}');
+      if (weight == null || !weight.isFinite || weight < 0 ||
+          reps == null || !reps.isFinite || reps <= 0 ||
+          reps != reps.roundToDouble()) return null;
+      final set = VolumeSet(weight: weight, reps: reps.toInt());
+      if (!VolumeExplorerService.isValid(set)) return null;
+      sets.add(set);
+    }
+    return sets;
+  }
+
+  void _resetAutofill() {
+    _autofillContext = null;
+    _autofillReference = null;
+    _lastAutofillIndex = null;
+    _clearSetEntry();
+  }
+
+  void _clearSetEntry() {
+    weightController.clear();
+    repsController.clear();
+    _weightEdited = false;
+    _repsEdited = false;
+    _lastAutofillIndex = null;
+  }
+
+  String _entryWeight(double weight) =>
+      weight.toString().replaceFirst(RegExp(r'\.0$'), '');
+
+  // Called only for the newest history request. Never overwrite text edited
+  // by the user, even if history or muscle-position lookups finish later.
+  void _syncAutofill(
+      String activeKey, Map<String, List<Map<String, dynamic>>> rowsByDay) {
+    if (!_usesWeightReps) return;
+    final contextKey = _currentAutofillContext;
+    if (_autofillContext != contextKey) {
+      final byDay = <String, List<VolumeSet>>{};
+      for (final entry in rowsByDay.entries) {
+        final sets = _toVolumeSets(entry.value);
+        if (sets != null) byDay[entry.key] = sets;
+      }
+      _autofillReference = VolumeExplorerService.bestHistoricalReference(
+          activeDayKey: activeKey, byDay: byDay);
+      _autofillContext = contextKey;
+      _lastAutofillIndex = null;
+    }
+    final completed = _toVolumeSets(rowsByDay[activeKey] ?? []);
+    if (completed == null || _lastAutofillIndex == completed.length) return;
+    _lastAutofillIndex = completed.length;
+    final next = VolumeExplorerService.nextAutofill(
+        reference: _autofillReference, completed: completed);
+    if (next == null) return;
+    if (!_weightEdited) weightController.text = _entryWeight(next.weight);
+    if (!_repsEdited) repsController.text = next.reps.toString();
+  }
+
+  String? get _autofillLabel {
+    final reference = _autofillReference;
+    final index = _lastAutofillIndex;
+    if (!_usesWeightReps || reference == null || index == null ||
+        _autofillContext != _currentAutofillContext) return null;
+    if (index >= reference.sets.length) return 'Reference: your last logged set';
+    return 'Best-volume reference: ${_formatDate(_dateFromDayKey(reference.dayKey))}'
+        ' • Set ${index + 1} of ${reference.sets.length}';
+  }
+
   // ---------- Sessions and muscle-position-aware history ----------
   Future<List<Map<String, dynamic>>> _fetchAllExerciseSessions(
     String userId,
@@ -411,6 +524,7 @@ class _ExerciseSessionPageState extends State<ExerciseSessionPage> {
           _referencePositions = {};
           _overallBestDayKey = immediateBestKey;
           _overallLongestHoldSeconds = immediateLongestHold;
+          _syncAutofill(activeKey, map);
 
           _isLoadingHistory = false;
         });
@@ -523,6 +637,7 @@ class _ExerciseSessionPageState extends State<ExerciseSessionPage> {
         _referencePositions = referencePositions;
         _overallBestDayKey = overallBestKey;
         _overallLongestHoldSeconds = overallLongestHold;
+        _syncAutofill(activeKey, map);
 
         _isLoadingHistory = false;
       });
@@ -536,10 +651,12 @@ class _ExerciseSessionPageState extends State<ExerciseSessionPage> {
   }
 
   Future<void> _saveSet() async {
-    if (_isSavingSet) return;
+    if (_isSavingSet || _isLoadingHistory) return;
+    final savingContext = _currentAutofillContext;
     final weight = double.tryParse(weightController.text.trim());
     final metricValue = double.tryParse(repsController.text.trim());
-    if (weight == null || metricValue == null) {
+    if (weight == null || !weight.isFinite || weight < 0 ||
+        metricValue == null || !metricValue.isFinite || metricValue <= 0) {
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(content: Text('Enter a valid load and metric value.')),
       );
@@ -562,6 +679,11 @@ class _ExerciseSessionPageState extends State<ExerciseSessionPage> {
         loadType: _selectedLoadType,
       );
       sessionSaved = true;
+      // Clear only after a successful insert. If XP fails, the set is still
+      // saved; reload will advance to the next historical set.
+      if (mounted && savingContext == _currentAutofillContext) {
+        _clearSetEntry();
+      }
       // Only call XP once for a newly inserted session. Never automatically
       // retry the RPC, since the database function is not idempotent.
       await Supabase.instance.client.rpc(
@@ -569,8 +691,6 @@ class _ExerciseSessionPageState extends State<ExerciseSessionPage> {
         params: {'session_id': res['id']},
       );
       if (!mounted) return;
-      weightController.clear();
-      repsController.clear();
       await _loadWorkoutHistory();
     } catch (e) {
       if (!mounted) return;
@@ -938,6 +1058,204 @@ class _ExerciseSessionPageState extends State<ExerciseSessionPage> {
     );
   }
 
+  Widget _buildChartSetTile(Map<String, dynamic> session) {
+    final metric = (session['metric_type'] ?? 'reps').toString();
+    final load = (session['load_type'] ?? 'weight').toString();
+    return ListTile(
+      dense: true,
+      leading: const Icon(Icons.fitness_center),
+      title: Text('${_loadLabel(load)}: ${_formatMetricValue(_numToDouble(session['weight']))}'),
+      subtitle: Text('${_metricLabel(metric)}: ${_formatMetricValue(_sessionMetricValue(session))}'),
+    );
+  }
+
+  String _volumeDisplay(double value) => value.toStringAsFixed(3)
+      .replaceFirst(RegExp(r'0+$'), '').replaceFirst(RegExp(r'\.$'), '');
+
+  Widget _volumeSetCell(VolumeSet? set, int index, {required bool alternative}) {
+    final theme = FitQuestTheme.dark;
+    if (set == null) {
+      return Padding(
+        padding: const EdgeInsets.all(8),
+        child: Text('—', style: theme.textTheme.bodySmall),
+      );
+    }
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.all(8),
+      decoration: BoxDecoration(
+        borderRadius: BorderRadius.circular(8),
+        color: alternative
+            ? theme.colorScheme.primary.withValues(alpha: 0.09)
+            : theme.colorScheme.onSurface.withValues(alpha: 0.04),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text('Set ${index + 1}', style: theme.textTheme.labelSmall),
+          const SizedBox(height: 2),
+          Text('${_entryWeight(set.weight)} × ${set.reps}',
+              style: theme.textTheme.titleSmall?.copyWith(
+                  color: alternative ? theme.colorScheme.primary : null)),
+          Text('Vol: ${_volumeDisplay(set.volume)}',
+              style: theme.textTheme.bodySmall),
+        ],
+      ),
+    );
+  }
+
+  Widget _volumeSummary(List<VolumeSet>? sets, {required bool alternative}) {
+    final theme = FitQuestTheme.dark;
+    if (sets == null) {
+      return const Text('No alternative');
+    }
+    final reps = sets.fold<int>(0, (sum, set) => sum + set.reps);
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Text(_volumeDisplay(VolumeExplorerService.totalVolume(sets)),
+            style: theme.textTheme.titleMedium?.copyWith(
+                color: alternative ? theme.colorScheme.primary : null)),
+        Text('${sets.length} sets • $reps reps', style: theme.textTheme.bodySmall),
+      ],
+    );
+  }
+
+  Widget _buildVolumeExplorer(List<VolumeSet> actual) {
+    final theme = FitQuestTheme.dark;
+    // A single-set workout cannot be reduced to zero sets.
+    final setAdjustment = actual.length == 1 && _volumeSetAdjustment == -1
+        ? 0 : _volumeSetAdjustment;
+    final alternative = VolumeExplorerService.calculate(
+      actual: actual,
+      weightAdjustmentPercent: _volumeWeightAdjustment,
+      setAdjustment: setAdjustment,
+    );
+    // Display lighter sets first; at equal weight, show fewer reps first.
+    // Copy the result so neither calculation nor historical set order changes.
+    final alternativeSets = List<VolumeSet>.of(
+      alternative?.sets ?? const <VolumeSet>[],
+    )..sort((a, b) {
+        final weightOrder = a.weight.compareTo(b.weight);
+        return weightOrder != 0 ? weightOrder : a.reps.compareTo(b.reps);
+      });
+    final rows = math.max(actual.length, alternativeSets.length);
+    final adjustment = _volumeWeightAdjustment;
+    final weightLabel = adjustment == 0 ? 'Original weight'
+        : '${adjustment.abs()}% ${adjustment < 0 ? 'lighter' : 'heavier'}';
+    final target = VolumeExplorerService.totalVolume(actual);
+    final difference = alternative == null ? 0.0 : alternative.volume - target;
+    // The service uses integer load units; this only normalizes harmless
+    // floating-point display noise around mathematically equal volume.
+    final displayDifference = difference.abs() < 0.0000001 ? 0.0 : difference;
+
+    return Padding(
+      padding: const EdgeInsets.all(10),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text('Volume Explorer', style: theme.textTheme.titleSmall),
+          const SizedBox(height: 8),
+          Row(
+            children: [
+              Expanded(child: Text('Weight adjustment', style: theme.textTheme.bodySmall)),
+              Text(weightLabel, style: theme.textTheme.labelLarge?.copyWith(
+                  color: theme.colorScheme.primary)),
+            ],
+          ),
+          Slider(
+            min: -25,
+            max: 25,
+            divisions: 10,
+            value: adjustment.toDouble(),
+            label: weightLabel,
+            onChanged: (value) => setState(() =>
+                _volumeWeightAdjustment = value.round()),
+          ),
+          Row(
+            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+            children: [
+              Text('25% lighter', style: theme.textTheme.labelSmall),
+              Text('Original', style: theme.textTheme.labelSmall),
+              Text('25% heavier', style: theme.textTheme.labelSmall),
+            ],
+          ),
+          const SizedBox(height: 12),
+          Text('Set adjustment', style: theme.textTheme.bodySmall),
+          const SizedBox(height: 4),
+          Wrap(
+            spacing: 5,
+            runSpacing: 5,
+            children: [
+              for (final option in const [-1, 0, 1])
+                ChoiceChip(
+                  label: Text(option == -1 ? '−1 set' : option == 1 ? '+1 set' : 'Same sets'),
+                  showCheckmark: false,
+                  selected: option == setAdjustment,
+                  onSelected: actual.length == 1 && option == -1
+                      ? null
+                      : (_) => setState(() => _volumeSetAdjustment = option),
+                ),
+            ],
+          ),
+          const Divider(),
+          Row(children: [
+            Expanded(child: Text('Actual workout', style: theme.textTheme.labelLarge)),
+            const SizedBox(width: 8),
+            Expanded(child: Text('Alternative', style: theme.textTheme.labelLarge?.copyWith(
+                color: theme.colorScheme.primary))),
+          ]),
+          const SizedBox(height: 6),
+          for (var i = 0; i < rows; i++)
+            Padding(
+              padding: const EdgeInsets.only(bottom: 6),
+              child: Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Expanded(child: _volumeSetCell(
+                      i < actual.length ? actual[i] : null, i, alternative: false)),
+                  const SizedBox(width: 8),
+                  Expanded(child: _volumeSetCell(
+                      i < alternativeSets.length
+                          ? alternativeSets[i] : null, i, alternative: true)),
+                ],
+              ),
+            ),
+          const Divider(),
+          Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Expanded(child: _volumeSummary(actual, alternative: false)),
+              const SizedBox(width: 8),
+              Expanded(child: _volumeSummary(alternative?.sets, alternative: true)),
+            ],
+          ),
+          const SizedBox(height: 8),
+          if (alternative == null)
+            Text(
+              target <= 0 || actual.any((set) => set.weight <= 0)
+                  ? 'Zero-load sets cannot be compared by external weight volume.'
+                  : 'No suitable alternative at this adjustment. Try another weight or set count.',
+              style: theme.textTheme.bodySmall,
+            )
+          else ...[
+            Text(
+              displayDifference == 0 ? 'Volume maintained'
+                  : 'Volume increased: +${_volumeDisplay(displayDifference)}'
+                    ' (+${(displayDifference / target * 100).toStringAsFixed(2)}%)',
+              style: theme.textTheme.labelLarge?.copyWith(color: theme.colorScheme.primary),
+            ),
+            if (adjustment != 0)
+              Text('Weights rounded to ${_entryWeight(alternative.weightIncrement)}-unit increments.',
+                  style: theme.textTheme.bodySmall),
+            Text('Volume comparison only; not a lifting prescription.',
+                style: theme.textTheme.bodySmall),
+          ],
+        ],
+      ),
+    );
+  }
+
   // Chronological performance chart. Uses the same metric-filtered daily
   // values as the history cards; no inferred positions for legacy records.
   Widget _buildProgressChart() {
@@ -956,6 +1274,9 @@ class _ExerciseSessionPageState extends State<ExerciseSessionPage> {
       sessionsByDayKey[selectedKey] ?? const <Map<String, dynamic>>[],
     )..sort((a, b) => (a['created_at'] ?? '').toString()
         .compareTo((b['created_at'] ?? '').toString()));
+    final actualVolumeSets = _usesWeightReps
+        ? _toVolumeSets(selectedSessions) : null;
+    final canExplore = actualVolumeSets != null && actualVolumeSets.isNotEmpty;
     // Use actual elapsed time between recorded sets, not active lifting time.
     final setTimes = selectedSessions
         .map((session) => DateTime.tryParse(
@@ -998,6 +1319,10 @@ class _ExerciseSessionPageState extends State<ExerciseSessionPage> {
                     final index = ((details.localPosition.dx - 18) / pointWidth)
                         .round().clamp(0, keys.length - 1);
                     setState(() {
+                      if (keys[index] != selectedKey) {
+                        _volumeWeightAdjustment = 0;
+                        _volumeSetAdjustment = 0;
+                      }
                       _selectedChartDayKey = keys[index];
                       // Keep details open to compare sets between points.
                     });
@@ -1072,7 +1397,18 @@ class _ExerciseSessionPageState extends State<ExerciseSessionPage> {
                         padding: EdgeInsets.all(12),
                         child: Text('No sets recorded for this workout.'),
                       )
-                    else
+                    else if (canExplore) ...[
+                      _buildVolumeExplorer(actualVolumeSets!),
+                      if (selectedSessions.any((row) => !_isWeightRepsRow(row))) ...[
+                        const Divider(height: 1),
+                        const Padding(
+                          padding: EdgeInsets.fromLTRB(12, 8, 12, 4),
+                          child: Text('Other measurements recorded that day'),
+                        ),
+                        ...selectedSessions.where((row) => !_isWeightRepsRow(row))
+                            .map((row) => _buildChartSetTile(row)),
+                      ],
+                    ] else
                       ...selectedSessions.asMap().entries.map((entry) {
                         final session = entry.value;
                         final metricType =
@@ -1528,9 +1864,16 @@ class _ExerciseSessionPageState extends State<ExerciseSessionPage> {
               )),
             ]),
             const SizedBox(height: 20),
+            if (_autofillLabel != null) ...[
+              Text(_autofillLabel!,
+                  style: FitQuestTheme.dark.textTheme.bodySmall),
+              const SizedBox(height: 6),
+            ],
             TextField(
               controller: weightController,
-              keyboardType: TextInputType.number,
+              enabled: !_isSavingSet,
+              onChanged: (_) => _weightEdited = true,
+              keyboardType: const TextInputType.numberWithOptions(decimal: true),
               decoration: InputDecoration(
                 labelText: _loadLabel(_selectedLoadType),
                 border: OutlineInputBorder(),
@@ -1549,9 +1892,15 @@ class _ExerciseSessionPageState extends State<ExerciseSessionPage> {
                     controlAffinity: ListTileControlAffinity.leading,
                     title: Text(_loadLabel(type), style: const TextStyle(fontSize: 13)),
                     value: _selectedLoadType == type,
-                    onChanged: (checked) {
-                      if (checked == true) {
-                        setState(() { _selectedLoadType = type; _metricPreferenceLoaded = true; });
+                    onChanged: _isSavingSet ? null : (checked) {
+                      if (checked == true && _selectedLoadType != type) {
+                        setState(() {
+                          _selectedLoadType = type;
+                          _metricPreferenceLoaded = true;
+                          _resetAutofill();
+                          _volumeWeightAdjustment = 0;
+                          _volumeSetAdjustment = 0;
+                        });
                         _loadWorkoutHistory();
                       }
                     },
@@ -1563,6 +1912,8 @@ class _ExerciseSessionPageState extends State<ExerciseSessionPage> {
 
             TextField(
               controller: repsController,
+              enabled: !_isSavingSet,
+              onChanged: (_) => _repsEdited = true,
               keyboardType: const TextInputType.numberWithOptions(decimal: true),
               decoration: InputDecoration(
                 labelText: _metricLabel(_selectedMetricType),
@@ -1582,9 +1933,15 @@ class _ExerciseSessionPageState extends State<ExerciseSessionPage> {
                     controlAffinity: ListTileControlAffinity.leading,
                     title: Text(_metricLabel(type), style: const TextStyle(fontSize: 13)),
                     value: _selectedMetricType == type,
-                    onChanged: (checked) {
-                      if (checked == true) {
-                        setState(() { _selectedMetricType = type; _metricPreferenceLoaded = true; });
+                    onChanged: _isSavingSet ? null : (checked) {
+                      if (checked == true && _selectedMetricType != type) {
+                        setState(() {
+                          _selectedMetricType = type;
+                          _metricPreferenceLoaded = true;
+                          _resetAutofill();
+                          _volumeWeightAdjustment = 0;
+                          _volumeSetAdjustment = 0;
+                        });
                         _loadWorkoutHistory();
                       }
                     },
@@ -1599,7 +1956,7 @@ class _ExerciseSessionPageState extends State<ExerciseSessionPage> {
               child: ElevatedButton.icon(
                 icon: const Icon(Icons.save),
                 label: Text(_isSavingSet ? "Saving..." : "Save Set"),
-                onPressed: _isSavingSet ? null : _saveSet,
+                onPressed: _isSavingSet || _isLoadingHistory ? null : _saveSet,
               ),
             ),
 
