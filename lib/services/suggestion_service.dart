@@ -5,9 +5,9 @@ import 'package:flutter/foundation.dart';
 
 import 'package:supabase_flutter/supabase_flutter.dart';
 
-enum SuggestedDayType { push, pull, legsCore }
+enum SuggestedDayType { push, pull, legsCore, chest, back, shoulders, arms, legs, core }
 
-enum SuggestedDayTypeChoice { auto, push, pull, legsCore }
+enum SuggestedDayTypeChoice { auto, push, pull, legsCore, chest, back, shoulders, arms, legs, core }
 
 class SuggestedRoutine {
   final SuggestedDayType dayType;
@@ -282,11 +282,16 @@ class SuggestionService {
       routine.dayType,
     );
 
-    final exerciseType = currentExerciseType.isNotEmpty
-        ? currentExerciseType
-        : fallbackExerciseType;
+    // A muscle-specific routine can use either push or pull exercises.
+    final muscleSpecific = _isMuscleGroupDayType(routine.dayType);
+    final exerciseType = muscleSpecific
+        ? ''
+        : (currentExerciseType.isNotEmpty
+            ? currentExerciseType
+            : fallbackExerciseType);
 
-    if (currentMuscleGroup.isEmpty || exerciseType.isEmpty) return routine;
+    if (currentMuscleGroup.isEmpty ||
+        (!muscleSpecific && exerciseType.isEmpty)) return routine;
 
     final candidates = await _loadReplacementCandidates(
       muscleGroup: currentMuscleGroup,
@@ -570,6 +575,14 @@ class SuggestionService {
       case SuggestedDayTypeChoice.legsCore:
         return SuggestedDayType.legsCore;
 
+      case SuggestedDayTypeChoice.chest:
+      case SuggestedDayTypeChoice.back:
+      case SuggestedDayTypeChoice.shoulders:
+      case SuggestedDayTypeChoice.arms:
+      case SuggestedDayTypeChoice.legs:
+      case SuggestedDayTypeChoice.core:
+        return SuggestedDayType.values.byName(choice.name);
+
       case SuggestedDayTypeChoice.auto:
         final user = supabase.auth.currentUser;
         if (user == null) return SuggestedDayType.push;
@@ -594,6 +607,15 @@ class SuggestionService {
 
       case SuggestedDayType.legsCore:
         return SuggestedDayType.push;
+
+      case SuggestedDayType.chest:
+      case SuggestedDayType.back:
+      case SuggestedDayType.shoulders:
+      case SuggestedDayType.arms:
+      case SuggestedDayType.legs:
+      case SuggestedDayType.core:
+        // Auto rotation still uses only completed push/pull/legs-core days.
+        return SuggestedDayType.push;
     }
   }
 
@@ -607,6 +629,14 @@ class SuggestionService {
 
       case SuggestedDayType.legsCore:
         return const ['legs', 'core'];
+
+      case SuggestedDayType.chest:
+      case SuggestedDayType.back:
+      case SuggestedDayType.shoulders:
+      case SuggestedDayType.arms:
+      case SuggestedDayType.legs:
+      case SuggestedDayType.core:
+        return [t.name];
     }
   }
 
@@ -619,9 +649,20 @@ class SuggestionService {
         return 'pull';
 
       case SuggestedDayType.legsCore:
+      case SuggestedDayType.chest:
+      case SuggestedDayType.back:
+      case SuggestedDayType.shoulders:
+      case SuggestedDayType.arms:
+      case SuggestedDayType.legs:
+      case SuggestedDayType.core:
         return '';
     }
   }
+
+  bool _isMuscleGroupDayType(SuggestedDayType dayType) =>
+      dayType != SuggestedDayType.push &&
+      dayType != SuggestedDayType.pull &&
+      dayType != SuggestedDayType.legsCore;
 
   List<String> _balancedMuscleGroupsForRoutine({
     required SuggestedDayType dayType,
@@ -1009,6 +1050,17 @@ class SuggestionService {
     SuggestedDayType t,
   ) {
     if (sessions.isEmpty) return null;
+
+    // The sessions are newest first. For a muscle-specific suggestion,
+    // exclude exercises from the most recent day that group was trained.
+    if (_isMuscleGroupDayType(t)) {
+      for (final session in sessions) {
+        if (_canonicalMuscleGroup(session.primaryMuscleGroup) == t.name) {
+          return _toLocalDay(session.createdAtLocal);
+        }
+      }
+      return null;
+    }
 
     final Map<String, List<_SessionRow>> byDay = {};
 

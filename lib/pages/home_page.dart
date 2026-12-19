@@ -192,7 +192,7 @@ class HomePageState extends State<HomePage> with WidgetsBindingObserver {
   Map<String, dynamic> _routineToJson(SuggestedRoutine r) {
     return {
       'minutes': r.minutes,
-      'dayType': r.dayType.name, // push / pull / legsCore (enum name)
+      'dayType': r.dayType.name, // Stable workout type enum name
       'message': r.message,
       'exercises': r.exercises, // already List<Map<String,dynamic>>
       'saved_at_utc': DateTime.now().toUtc().toIso8601String(),
@@ -215,20 +215,8 @@ class HomePageState extends State<HomePage> with WidgetsBindingObserver {
 
       if (minutes <= 0) return null;
 
-      SuggestedDayType dayType;
-      switch (dayTypeStr) {
-        case 'push':
-          dayType = SuggestedDayType.push;
-          break;
-        case 'pull':
-          dayType = SuggestedDayType.pull;
-          break;
-        case 'legsCore':
-          dayType = SuggestedDayType.legsCore;
-          break;
-        default:
-          return null;
-      }
+      // Existing saved enum names remain valid, including older routines.
+      final dayType = SuggestedDayType.values.byName(dayTypeStr);
 
       return SuggestedRoutine(
         minutes: minutes,
@@ -1295,6 +1283,18 @@ class HomePageState extends State<HomePage> with WidgetsBindingObserver {
         return 'Pull';
       case SuggestedDayType.legsCore:
         return 'Legs/Core';
+      case SuggestedDayType.chest:
+        return 'Chest';
+      case SuggestedDayType.back:
+        return 'Back';
+      case SuggestedDayType.shoulders:
+        return 'Shoulders';
+      case SuggestedDayType.arms:
+        return 'Arms';
+      case SuggestedDayType.legs:
+        return 'Legs';
+      case SuggestedDayType.core:
+        return 'Core';
     }
   }
 
@@ -1308,6 +1308,18 @@ class HomePageState extends State<HomePage> with WidgetsBindingObserver {
         return 'Pull';
       case SuggestedDayTypeChoice.legsCore:
         return 'Legs/Core';
+      case SuggestedDayTypeChoice.chest:
+        return 'Chest';
+      case SuggestedDayTypeChoice.back:
+        return 'Back';
+      case SuggestedDayTypeChoice.shoulders:
+        return 'Shoulders';
+      case SuggestedDayTypeChoice.arms:
+        return 'Arms';
+      case SuggestedDayTypeChoice.legs:
+        return 'Legs';
+      case SuggestedDayTypeChoice.core:
+        return 'Core';
     }
   }
 
@@ -1337,10 +1349,11 @@ class HomePageState extends State<HomePage> with WidgetsBindingObserver {
             DropdownButtonFormField<SuggestedDayTypeChoice>(
               value: choice,
               decoration: const InputDecoration(
-                labelText: 'Day type',
+                labelText: 'Type',
                 border: OutlineInputBorder(),
               ),
               items: SuggestedDayTypeChoice.values
+                  .where((c) => c != SuggestedDayTypeChoice.legsCore)
                   .map(
                     (c) => DropdownMenuItem(
                       value: c,

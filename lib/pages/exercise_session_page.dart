@@ -37,11 +37,8 @@ class _ExerciseSessionPageState extends State<ExerciseSessionPage> {
 
   // --- Current workout and paged historical workout days
   String? todayDayKey;
-  List<String> previousDayKeys = []; // All earlier days, newest first.
-  int _historyPage = 0;
   String? _selectedChartDayKey;
   bool _chartDetailsExpanded = false;
-  static const int _historyPageSize = 4;
   int? _currentPosition;
   final _positionService = MuscleExercisePositionService();
   Set<String> _bestReferenceDayKeys = <String>{};
@@ -399,13 +396,12 @@ class _ExerciseSessionPageState extends State<ExerciseSessionPage> {
       }
       if (immediateHasVolume[activeKey] == true &&
           (immediateBestVolume == null ||
-              immediateVolume[activeKey]! > immediateBestVolume)) {
+              immediateVolume[activeKey]! >= immediateBestVolume)) {
         immediateBestKey = activeKey;
       }
       if (mounted && request == _historyRequest && _todayKey() == activeKey) {
         setState(() {
           todayDayKey = map[activeKey]!.isNotEmpty ? activeKey : null;
-          previousDayKeys = immediateKeys;
           sessionsByDayKey = Map.of(map);
           volumeByDayKey = immediateVolume;
           hasVolumeByDayKey = immediateHasVolume;
@@ -415,9 +411,7 @@ class _ExerciseSessionPageState extends State<ExerciseSessionPage> {
           _referencePositions = {};
           _overallBestDayKey = immediateBestKey;
           _overallLongestHoldSeconds = immediateLongestHold;
-          if (_historyPage * _historyPageSize >= immediateKeys.length) {
-            _historyPage = 0;
-          }
+
           _isLoadingHistory = false;
         });
       }
@@ -502,11 +496,11 @@ class _ExerciseSessionPageState extends State<ExerciseSessionPage> {
         }
       }
       // The active workout day can supersede the historical overall best.
-      // A tie retains the existing historical record; only a strictly higher
-      // matching performance earns the new overall-best highlight.
+      // A tie favors the active (most recent) workout, consistent with
+      // historical comparisons that prefer the newest matching record.
       if (hasVolMap[activeKey] == true &&
           (overallBestVolume == null ||
-              volMap[activeKey]! > overallBestVolume)) {
+              volMap[activeKey]! >= overallBestVolume)) {
         overallBestVolume = volMap[activeKey]!;
         overallBestKey = activeKey;
       }
@@ -520,7 +514,6 @@ class _ExerciseSessionPageState extends State<ExerciseSessionPage> {
       }
       setState(() {
         todayDayKey = map[activeKey]!.isNotEmpty ? activeKey : null;
-        previousDayKeys = priorKeys;
         sessionsByDayKey = map;
         volumeByDayKey = volMap;
         hasVolumeByDayKey = hasVolMap;
@@ -530,9 +523,7 @@ class _ExerciseSessionPageState extends State<ExerciseSessionPage> {
         _referencePositions = referencePositions;
         _overallBestDayKey = overallBestKey;
         _overallLongestHoldSeconds = overallLongestHold;
-        if (_historyPage * _historyPageSize >= priorKeys.length) {
-          _historyPage = 0;
-        }
+
         _isLoadingHistory = false;
       });
     } catch (e) {
@@ -965,6 +956,24 @@ class _ExerciseSessionPageState extends State<ExerciseSessionPage> {
       sessionsByDayKey[selectedKey] ?? const <Map<String, dynamic>>[],
     )..sort((a, b) => (a['created_at'] ?? '').toString()
         .compareTo((b['created_at'] ?? '').toString()));
+    // Use actual elapsed time between recorded sets, not active lifting time.
+    final setTimes = selectedSessions
+        .map((session) => DateTime.tryParse(
+            (session['created_at'] ?? '').toString()))
+        .whereType<DateTime>()
+        .toList()..sort();
+    final hasSetTiming = setTimes.length == selectedSessions.length &&
+        setTimes.length >= 2;
+    final totalSetTime = hasSetTiming
+        ? setTimes.last.difference(setTimes.first) : null;
+    final averageSetInterval = totalSetTime == null ? null : Duration(
+        milliseconds: (totalSetTime.inMilliseconds /
+            (setTimes.length - 1)).round());
+    String formatSetTime(Duration? duration) {
+      if (duration == null) return '—';
+      final seconds = (duration.inMilliseconds / 1000).round();
+      return '${seconds ~/ 60}m ${(seconds % 60).toString().padLeft(2, '0')}s';
+    }
     final pointWidth = 74.0;
     final plotWidth = math.max(300.0, keys.length * pointWidth + 36);
 
@@ -1037,6 +1046,14 @@ class _ExerciseSessionPageState extends State<ExerciseSessionPage> {
                                 ),
                                 Text(
                                   'Muscle-group order: ${selectedPosition == null ? 'Not recorded' : _positionLabel(selectedPosition)}  •  ${selectedSessions.length} sets${values[selectedIndex] == best ? '  •  Best performance' : ''}',
+                                  style: FitQuestTheme.dark.textTheme.bodySmall,
+                                ),
+                                Text(
+                                  'Total set time: ${formatSetTime(totalSetTime)}',
+                                  style: FitQuestTheme.dark.textTheme.bodySmall,
+                                ),
+                                Text(
+                                  'Avg. time between sets: ${formatSetTime(averageSetInterval)}',
                                   style: FitQuestTheme.dark.textTheme.bodySmall,
                                 ),
                               ],
@@ -1635,86 +1652,11 @@ class _ExerciseSessionPageState extends State<ExerciseSessionPage> {
             const SizedBox(height: 20),
 
             // ----------------- Historical progress chart -----------------
-            _buildProgressChart(),
-            const SizedBox(height: 20),
-
-            // ----------------- Paged Previous Days -----------------
-            const FitQuestSectionHeader(
-              title: 'Previous days',
-              icon: Icons.history,
-            ),
-            const SizedBox(height: 8),
-            Text(
-              isBacklogging
-                  ? 'Earlier workout days before the selected backlog date. '
-                    'Best performance for the selected metric is highlighted; position-specific bests are also marked.'
-                  : 'Browse all previous workout days, four at a time. '
-                    'Best performance for the selected metric is highlighted; position-specific bests are also marked.',
-              style: FitQuestTheme.dark.textTheme.bodySmall,
-            ),
-            const SizedBox(height: 12),
-            if (_isLoadingHistory)
+            if (_isLoadingHistory && volumeByDayKey.isEmpty)
               const Center(child: CircularProgressIndicator())
-            else if (previousDayKeys.isEmpty)
-              const Card(
-                child: ListTile(
-                  leading: Icon(Icons.history),
-                  title: Text('No previous workout days for this exercise.'),
-                ),
-              )
-            else ...[
-              ...previousDayKeys
-                  .skip(_historyPage * _historyPageSize)
-                  .take(_historyPageSize)
-                  .map((key) => _buildWorkoutDayCard(
-                        dayKey: key,
-                        title: _formatDate(_dateFromDayKey(key)),
-                      )),
-              Row(
-                mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                children: [
-                  TextButton.icon(
-                    onPressed: _historyPage == 0
-                        ? null
-                        : () => setState(() => _historyPage--),
-                    icon: const Icon(Icons.chevron_left),
-                    label: const Text('Newer'),
-                  ),
-                  Text(
-                    '${_historyPage + 1} / '
-                    '${(previousDayKeys.length + _historyPageSize - 1) ~/ _historyPageSize}',
-                    style: FitQuestTheme.dark.textTheme.bodySmall,
-                  ),
-                  TextButton.icon(
-                    onPressed: (_historyPage + 1) * _historyPageSize >=
-                            previousDayKeys.length
-                        ? null
-                        : () => setState(() => _historyPage++),
-                    icon: const Icon(Icons.chevron_right),
-                    label: const Text('Older'),
-                  ),
-                ],
-              ),
-              ...(_bestReferenceDayKeys.toList()
-                    ..sort((a, b) => (positionByDayKey[a] ?? 0)
-                        .compareTo(positionByDayKey[b] ?? 0)))
-                  .where((key) => key != _todayKey() && !previousDayKeys
-                      .skip(_historyPage * _historyPageSize)
-                      .take(_historyPageSize)
-                      .contains(key))
-                  .map((key) => TextButton.icon(
-                        onPressed: () => setState(() {
-                          _historyPage = previousDayKeys.indexOf(key) ~/
-                              _historyPageSize;
-                        }),
-                        icon: const Icon(Icons.emoji_events_outlined),
-                        label: Text(key == _overallBestDayKey
-                             ? 'Jump to overall best ${_performanceLabel.toLowerCase()}'
-                             : 'Jump to best ${positionByDayKey[key] == null ? 'exercise' : _positionLabel(positionByDayKey[key]!)} day'),
-                      )),
-            ],
-
-            const SizedBox(height: 24),
+            else
+              _buildProgressChart(),
+            const SizedBox(height: 20),
 
             // ----------------- Exercise Form Videos -----------------
             const FitQuestSectionHeader(
