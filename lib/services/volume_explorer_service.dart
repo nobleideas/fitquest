@@ -308,8 +308,8 @@ class VolumeExplorerService {
         .fold<int>(0, (a, b) => a + b);
     var current = volume();
 
-    // Prefer a finishing rep with the smallest overshoot when available;
-    // otherwise move towards the original rep pattern, one rep at a time.
+    // Prefer a finishing rep when available, but prioritize the original
+    // rep pattern among finishing choices. Minimize overshoot on ties.
     while (current < targetUnits) {
       int? best;
       for (var i = 0; i < count; i++) {
@@ -320,10 +320,14 @@ class VolumeExplorerService {
         }
         final finishes = current + weights[i] >= targetUnits;
         final bestFinishes = current + weights[best] >= targetUnits;
+        final deficit = ideal[i] - reps[i];
+        final bestDeficit = ideal[best] - reps[best];
         if ((finishes && !bestFinishes) ||
-            (finishes && bestFinishes && weights[i] < weights[best]) ||
-            (!finishes && !bestFinishes &&
-                ideal[i] - reps[i] > ideal[best] - reps[best])) {
+            (finishes && bestFinishes &&
+                (deficit > bestDeficit + 1e-9 ||
+                    ((deficit - bestDeficit).abs() <= 1e-9 &&
+                        weights[i] < weights[best]))) ||
+            (!finishes && !bestFinishes && deficit > bestDeficit)) {
           best = i;
         }
       }
@@ -346,6 +350,8 @@ class VolumeExplorerService {
 
     // A rep moved from a heavier set to a lighter set can reduce
     // overshoot without losing a rep or falling below the threshold.
+    // Only accept transfers that do not increase the combined squared
+    // deviation from the scaled historical rep pattern.
     while (current > targetUnits) {
       int? from;
       int? to;
@@ -354,6 +360,11 @@ class VolumeExplorerService {
         if (reps[i] <= 1) continue;
         for (var j = 0; j < count; j++) {
           if (reps[j] >= cap) continue;
+          final fromDeviation = reps[i] - ideal[i];
+          final toDeviation = reps[j] - ideal[j];
+          // Moving one rep improves or preserves squared error exactly
+          // when the donor's deviation exceeds the receiver's by >= 1.
+          if (fromDeviation - toDeviation < 1 - 1e-9) continue;
           final reduction = weights[i] - weights[j];
           if (reduction > bestReduction &&
               current - reduction >= targetUnits) {
