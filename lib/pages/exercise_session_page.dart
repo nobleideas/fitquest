@@ -61,8 +61,11 @@ class _ExerciseSessionPageState extends State<ExerciseSessionPage> {
   int? _lastAutofillIndex;
   bool _weightEdited = false;
   bool _repsEdited = false;
-  int _volumeWeightAdjustment = 0;
+  int _volumeVariationOffset = 0;
+  int _volumeTargetBasisPoints = 0;
   int _volumeSetAdjustment = 0;
+  String? _volumeVariationsCacheKey;
+  VolumeVariations? _volumeVariationsCache;
 
   // -------- Form video state --------
   final ImagePicker _picker = ImagePicker();
@@ -105,7 +108,8 @@ class _ExerciseSessionPageState extends State<ExerciseSessionPage> {
     setState(() {
       _resetAutofill();
       _selectedChartDayKey = null;
-      _volumeWeightAdjustment = 0;
+      _volumeVariationOffset = 0;
+      _volumeTargetBasisPoints = 0;
       _volumeSetAdjustment = 0;
     });
     _loadWorkoutHistory();
@@ -1121,16 +1125,33 @@ class _ExerciseSessionPageState extends State<ExerciseSessionPage> {
     );
   }
 
+  // Reuse the generated menu while moving the variation slider. A different
+  // historical breakdown, set adjustment, or volume target generates a
+  // fresh menu without making any network calls.
+  VolumeVariations? _volumeVariationsFor(
+      List<VolumeSet> actual, int setAdjustment) {
+    final setKey = actual.map((set) => '${set.weight}:${set.reps}').join('|');
+    final key = '$_volumeTargetBasisPoints/$setAdjustment/$setKey';
+    if (_volumeVariationsCacheKey != key) {
+      _volumeVariationsCache = VolumeExplorerService.generateVariations(
+        actual: actual,
+        setAdjustment: setAdjustment,
+        volumeIncreaseBasisPoints: _volumeTargetBasisPoints,
+      );
+      _volumeVariationsCacheKey = key;
+    }
+    return _volumeVariationsCache;
+  }
+
   Widget _buildVolumeExplorer(List<VolumeSet> actual) {
     final theme = FitQuestTheme.dark;
     // A single-set workout cannot be reduced to zero sets.
     final setAdjustment = actual.length == 1 && _volumeSetAdjustment == -1
         ? 0 : _volumeSetAdjustment;
-    final alternative = VolumeExplorerService.calculate(
-      actual: actual,
-      weightAdjustmentPercent: _volumeWeightAdjustment,
-      setAdjustment: setAdjustment,
-    );
+    final variations = _volumeVariationsFor(actual, setAdjustment);
+    final offset = variations == null ? 0 : _volumeVariationOffset
+        .clamp(variations.minOffset, variations.maxOffset).toInt();
+    final alternative = variations?.atOffset(offset);
     // Display lighter sets first; at equal weight, show fewer reps first.
     // Copy the result so neither calculation nor historical set order changes.
     final alternativeSets = List<VolumeSet>.of(
@@ -1140,11 +1161,16 @@ class _ExerciseSessionPageState extends State<ExerciseSessionPage> {
         return weightOrder != 0 ? weightOrder : a.reps.compareTo(b.reps);
       });
     final rows = math.max(actual.length, alternativeSets.length);
-    final adjustment = _volumeWeightAdjustment;
-    final weightLabel = adjustment == 0 ? 'Original weight'
-        : '${adjustment.abs()}% ${adjustment < 0 ? 'lighter' : 'heavier'}';
-    final target = VolumeExplorerService.totalVolume(actual);
-    final difference = alternative == null ? 0.0 : alternative.volume - target;
+    final targetLabel = _volumeTargetBasisPoints == 0 ? 'Maintain'
+        : '+${_volumeDisplay(_volumeTargetBasisPoints / 100)}%';
+    final variationLabel = variations == null ? 'Unavailable'
+        : offset == 0 ? 'Balanced'
+        : '${offset.abs()} ${offset < 0 ? 'lighter' : 'heavier'}';
+    final historicalVolume = VolumeExplorerService.totalVolume(actual);
+    final target = alternative?.targetVolume ??
+        historicalVolume * (1 + _volumeTargetBasisPoints / 10000);
+    final difference = alternative == null
+        ? 0.0 : alternative.volume - historicalVolume;
     // The service uses integer load units; this only normalizes harmless
     // floating-point display noise around mathematically equal volume.
     final displayDifference = difference.abs() < 0.0000001 ? 0.0 : difference;
@@ -1158,26 +1184,35 @@ class _ExerciseSessionPageState extends State<ExerciseSessionPage> {
           const SizedBox(height: 8),
           Row(
             children: [
-              Expanded(child: Text('Weight adjustment', style: theme.textTheme.bodySmall)),
-              Text(weightLabel, style: theme.textTheme.labelLarge?.copyWith(
+              Expanded(child: Text('Volume target', style: theme.textTheme.bodySmall)),
+              Text(targetLabel, style: theme.textTheme.labelLarge?.copyWith(
                   color: theme.colorScheme.primary)),
             ],
           ),
           Slider(
-            min: -25,
-            max: 25,
-            divisions: 10,
-            value: adjustment.toDouble(),
-            label: weightLabel,
-            onChanged: (value) => setState(() =>
-                _volumeWeightAdjustment = value.round()),
+            min: 0,
+            max: 1000,
+            divisions: 4,
+            value: _volumeTargetBasisPoints.toDouble(),
+            label: targetLabel,
+            onChanged: (value) => setState(() {
+              _volumeTargetBasisPoints = value.round();
+              _volumeVariationOffset = 0;
+            }),
           ),
           Row(
             mainAxisAlignment: MainAxisAlignment.spaceBetween,
             children: [
-              Text('25% lighter', style: theme.textTheme.labelSmall),
-              Text('Original', style: theme.textTheme.labelSmall),
-              Text('25% heavier', style: theme.textTheme.labelSmall),
+              Text('Maintain', style: theme.textTheme.labelSmall),
+              Text('+5%', style: theme.textTheme.labelSmall),
+              Text('+10%', style: theme.textTheme.labelSmall),
+            ],
+          ),
+          const SizedBox(height: 8),
+          Row(
+            children: [
+              Expanded(child: Text('Minimum target volume', style: theme.textTheme.bodySmall)),
+              Text(_volumeDisplay(target), style: theme.textTheme.labelLarge),
             ],
           ),
           const SizedBox(height: 12),
@@ -1194,10 +1229,49 @@ class _ExerciseSessionPageState extends State<ExerciseSessionPage> {
                   selected: option == setAdjustment,
                   onSelected: actual.length == 1 && option == -1
                       ? null
-                      : (_) => setState(() => _volumeSetAdjustment = option),
+                      : (_) => setState(() {
+                          if (_volumeSetAdjustment != option) {
+                            _volumeSetAdjustment = option;
+                            _volumeVariationOffset = 0;
+                          }
+                        }),
                 ),
             ],
           ),
+          const Divider(),
+          Row(
+            children: [
+              Expanded(child: Text('Workout variation', style: theme.textTheme.bodySmall)),
+              Text(variationLabel, style: theme.textTheme.labelLarge?.copyWith(
+                  color: theme.colorScheme.primary)),
+            ],
+          ),
+          if (variations != null) ...[
+            if (variations.count > 1) ...[
+              Slider(
+                min: variations.minOffset.toDouble(),
+                max: variations.maxOffset.toDouble(),
+                divisions: variations.count - 1,
+                value: offset.toDouble(),
+                label: variationLabel,
+                onChanged: (value) => setState(() =>
+                    _volumeVariationOffset = value.round()),
+              ),
+              Row(
+                mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                children: [
+                  Text(variations.minOffset < 0 ? 'Lighter' : 'Balanced',
+                      style: theme.textTheme.labelSmall),
+                  Text(variations.maxOffset > 0 ? 'Heavier' : 'Balanced',
+                      style: theme.textTheme.labelSmall),
+                ],
+              ),
+            ],
+            Text(
+              '${variations.count} distinct ${variations.count == 1 ? 'workout' : 'workouts'} available',
+              style: theme.textTheme.bodySmall,
+            ),
+          ],
           const Divider(),
           Row(children: [
             Expanded(child: Text('Actual workout', style: theme.textTheme.labelLarge)),
@@ -1233,19 +1307,22 @@ class _ExerciseSessionPageState extends State<ExerciseSessionPage> {
           const SizedBox(height: 8),
           if (alternative == null)
             Text(
-              target <= 0 || actual.any((set) => set.weight <= 0)
+              historicalVolume <= 0 || actual.any((set) => set.weight <= 0)
                   ? 'Zero-load sets cannot be compared by external weight volume.'
-                  : 'No suitable alternative at this adjustment. Try another weight or set count.',
+                  : 'No suitable alternative. Try a lower volume target or another set count.',
               style: theme.textTheme.bodySmall,
             )
           else ...[
             Text(
               displayDifference == 0 ? 'Volume maintained'
                   : 'Volume increased: +${_volumeDisplay(displayDifference)}'
-                    ' (+${(displayDifference / target * 100).toStringAsFixed(2)}%)',
+                    ' (+${(displayDifference / historicalVolume * 100).toStringAsFixed(2)}%)',
               style: theme.textTheme.labelLarge?.copyWith(color: theme.colorScheme.primary),
             ),
-            if (adjustment != 0)
+            if (_volumeTargetBasisPoints > 0)
+              Text('Volume progression target achieved.',
+                  style: theme.textTheme.bodySmall),
+            if (offset != 0 || _volumeTargetBasisPoints != 0 || setAdjustment != 0)
               Text('Weights rounded to ${_entryWeight(alternative.weightIncrement)}-unit increments.',
                   style: theme.textTheme.bodySmall),
             Text('Volume comparison only; not a lifting prescription.',
@@ -1320,7 +1397,8 @@ class _ExerciseSessionPageState extends State<ExerciseSessionPage> {
                         .round().clamp(0, keys.length - 1);
                     setState(() {
                       if (keys[index] != selectedKey) {
-                        _volumeWeightAdjustment = 0;
+                        _volumeVariationOffset = 0;
+                        _volumeTargetBasisPoints = 0;
                         _volumeSetAdjustment = 0;
                       }
                       _selectedChartDayKey = keys[index];
@@ -1898,7 +1976,8 @@ class _ExerciseSessionPageState extends State<ExerciseSessionPage> {
                           _selectedLoadType = type;
                           _metricPreferenceLoaded = true;
                           _resetAutofill();
-                          _volumeWeightAdjustment = 0;
+                          _volumeVariationOffset = 0;
+                          _volumeTargetBasisPoints = 0;
                           _volumeSetAdjustment = 0;
                         });
                         _loadWorkoutHistory();
@@ -1939,7 +2018,8 @@ class _ExerciseSessionPageState extends State<ExerciseSessionPage> {
                           _selectedMetricType = type;
                           _metricPreferenceLoaded = true;
                           _resetAutofill();
-                          _volumeWeightAdjustment = 0;
+                          _volumeVariationOffset = 0;
+                          _volumeTargetBasisPoints = 0;
                           _volumeSetAdjustment = 0;
                         });
                         _loadWorkoutHistory();
