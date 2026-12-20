@@ -35,6 +35,37 @@ class VolumeAlternative {
 
   double get volume => VolumeExplorerService.totalVolume(sets);
   int get totalReps => sets.fold(0, (sum, set) => sum + set.reps);
+  double get averageWeight =>
+      sets.fold<double>(0, (sum, set) => sum + set.weight) / sets.length;
+}
+
+/// Unique alternatives arranged in ascending average set weight.
+/// Offset 0 is the balanced choice; negative/positive offsets are distinct
+/// lighter/heavier choices relative to that choice, not percentages.
+class VolumeVariations {
+  final List<VolumeAlternative> lighter;
+  final VolumeAlternative balanced;
+  final List<VolumeAlternative> heavier;
+
+  VolumeVariations({
+    required List<VolumeAlternative> lighter,
+    required this.balanced,
+    required List<VolumeAlternative> heavier,
+  }) : lighter = List.unmodifiable(lighter),
+       heavier = List.unmodifiable(heavier);
+
+  int get minOffset => -lighter.length;
+  int get maxOffset => heavier.length;
+  int get count => lighter.length + 1 + heavier.length;
+
+  VolumeAlternative atOffset(int offset) {
+    if (offset < minOffset || offset > maxOffset) {
+      throw RangeError.range(offset, minOffset, maxOffset, 'offset');
+    }
+    if (offset < 0) return lighter[offset + lighter.length];
+    if (offset > 0) return heavier[offset - 1];
+    return balanced;
+  }
 }
 
 /// Pure local calculation; no database, Flutter, or strength prediction.
@@ -97,6 +128,122 @@ class VolumeExplorerService {
     return 1;
   }
 
+  /// A canonical signature ignores set display order but preserves every
+  /// weight/repetition pairing, including repeated sets.
+  static String _signature(VolumeAlternative candidate) {
+    final pairs = candidate.sets
+        .map((set) => '${_units(set.weight)}:${set.reps}').toList()..sort();
+    return pairs.join('|');
+  }
+
+  /// Generate a finite menu using the existing solver with 1% internal
+  /// adjustment steps. Rounded duplicates are discarded. Each available
+  /// slider position represents a different set routine. No artificial
+  /// permutations, new weights outside the 25% bound, or extra sets.
+  ///
+  /// The center favors the historical average reps per set, then familiar
+  /// loads and small volume overshoot. It can move when the target changes.
+  /// At the original target with the original set count, the historical
+  /// workout itself is the center.
+  static VolumeVariations? generateVariations({
+    required List<VolumeSet> actual,
+    required int setAdjustment,
+    int volumeIncreaseBasisPoints = 0,
+    int maxRepsPerSet = 30,
+  }) {
+    if (actual.isEmpty || !actual.every(isValid) ||
+        actual.any((set) => set.weight <= 0) ||
+        setAdjustment < -1 || setAdjustment > 1 ||
+        actual.length + setAdjustment < 1 ||
+        volumeIncreaseBasisPoints < 0 || volumeIncreaseBasisPoints > 1000 ||
+        maxRepsPerSet < 1) {
+      return null;
+    }
+
+    final candidates = <VolumeAlternative>[];
+    final signatures = <String>{};
+    final historicalAvgWeight =
+        actual.fold<double>(0, (sum, set) => sum + set.weight) / actual.length;
+    final historicalAvgReps =
+        actual.fold<int>(0, (sum, set) => sum + set.reps) / actual.length;
+
+    for (var pct = -25; pct <= 25; pct++) {
+      final candidate = calculate(
+        actual: actual,
+        weightAdjustmentPercent: pct,
+        setAdjustment: setAdjustment,
+        volumeIncreaseBasisPoints: volumeIncreaseBasisPoints,
+        maxRepsPerSet: maxRepsPerSet,
+      );
+      if (candidate == null) continue;
+
+      // The old solver rounds to equipment increments. The new menu also
+      // enforces the actual weight bounds after rounding. The solver's
+      // result still has source order, so compare corresponding sets.
+      var withinBounds = true;
+      for (var i = 0; i < candidate.sets.length; i++) {
+        final source = actual[math.min(i, actual.length - 1)];
+        final original = _units(source.weight);
+        final adjusted = _units(candidate.sets[i].weight);
+        if (adjusted * 4 < original * 3 || adjusted * 4 > original * 5) {
+          withinBounds = false;
+          break;
+        }
+      }
+      if (!withinBounds || !signatures.add(_signature(candidate))) continue;
+      candidates.add(candidate);
+    }
+
+    if (candidates.isEmpty) return null;
+
+    double balanceScore(VolumeAlternative candidate) {
+      final averageReps = candidate.totalReps / candidate.sets.length;
+      final repDifference = (averageReps - historicalAvgReps).abs();
+      final relativeWeightDifference =
+          (candidate.averageWeight - historicalAvgWeight).abs() /
+              historicalAvgWeight;
+      final overshoot = math.max(0.0, candidate.volume - candidate.targetVolume);
+      // Scale-independent scoring: a one-rep average change is more costly
+      // than a modest proportional load change, with overshoot penalized in
+      // equivalent historical-average-weight rep units.
+      return repDifference + 4 * relativeWeightDifference +
+          overshoot / historicalAvgWeight;
+    }
+
+    var balanced = candidates.first;
+    if (volumeIncreaseBasisPoints == 0 && setAdjustment == 0) {
+      // Keep the exact recorded pairing as the center, even if an internal
+      // rounding step yielded another equal-volume routine.
+      balanced = calculate(actual: actual, weightAdjustmentPercent: 0,
+          setAdjustment: 0, maxRepsPerSet: maxRepsPerSet)!;
+    } else {
+      for (final candidate in candidates.skip(1)) {
+        if (balanceScore(candidate) < balanceScore(balanced)) {
+          balanced = candidate;
+        }
+      }
+    }
+
+    candidates.sort((a, b) => a.averageWeight.compareTo(b.averageWeight));
+    final balancedSignature = _signature(balanced);
+    final lighter = <VolumeAlternative>[];
+    final heavier = <VolumeAlternative>[];
+    for (final candidate in candidates) {
+      if (_signature(candidate) == balancedSignature) continue;
+      if (candidate.averageWeight < balanced.averageWeight) {
+        lighter.add(candidate);
+      } else if (candidate.averageWeight > balanced.averageWeight) {
+        heavier.add(candidate);
+      }
+    }
+
+    return VolumeVariations(
+      lighter: lighter.skip(math.max(0, lighter.length - 5)).toList(),
+      balanced: balanced,
+      heavier: heavier.take(5).toList(),
+    );
+  }
+
   /// Keep source order. +1 repeats the final source set; -1 removes the final
   /// source set. Scale reps around the historical pattern, then make small
   /// whole-rep corrections to hit or exceed the source volume.
@@ -107,9 +254,11 @@ class VolumeExplorerService {
     required List<VolumeSet> actual,
     required int weightAdjustmentPercent,
     required int setAdjustment,
+    int volumeIncreaseBasisPoints = 0,
     int maxRepsPerSet = 30,
   }) {
     if (actual.isEmpty || !actual.every(isValid) ||
+        volumeIncreaseBasisPoints < 0 || volumeIncreaseBasisPoints > 1000 ||
         weightAdjustmentPercent < -25 || weightAdjustmentPercent > 25 ||
         setAdjustment < -1 || setAdjustment > 1 || maxRepsPerSet < 1 ||
         actual.length + setAdjustment < 1) return null;
@@ -125,11 +274,16 @@ class VolumeExplorerService {
     }
     if (originalUnits.any((weight) => weight <= 0)) return null;
     final increment = _increment(originalUnits);
-    final targetUnits = List.generate(actual.length,
+    final historicalUnits = List.generate(actual.length,
         (i) => originalUnits[i] * actual[i].reps).fold<int>(0, (a, b) => a + b);
-    if (targetUnits <= 0) return null;
+    if (historicalUnits <= 0) return null;
+    // Round UP to the next thousandth, so progression never undercuts the
+    // user's selected minimum. Basis points represent 0–10% (0–1000).
+    final targetUnits =
+        (historicalUnits * (10000 + volumeIncreaseBasisPoints) + 9999) ~/ 10000;
     final target = targetUnits / _scale;
-    if (weightAdjustmentPercent == 0 && setAdjustment == 0) {
+    if (weightAdjustmentPercent == 0 && setAdjustment == 0 &&
+        volumeIncreaseBasisPoints == 0) {
       return VolumeAlternative(sets: actual,
           weightIncrement: increment / _scale, targetVolume: target);
     }
