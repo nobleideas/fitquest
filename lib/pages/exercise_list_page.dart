@@ -350,112 +350,170 @@ class _ExerciseListPageState extends State<ExerciseListPage> {
     return ids;
   }
 
-  Future<void> _addExercise() async {
-    final nameController = TextEditingController();
+  static const _types = ['push', 'pull', 'cardio'];
+  static const _muscles = ['back', 'chest', 'shoulders', 'arms', 'legs', 'core'];
 
-    String primaryMuscleGroup = 'back';
-    String type = 'push';
+  String _exerciseSubtitle(Map<String, dynamic> exercise) {
+    final type = (exercise['type'] ?? '').toString();
+    if (type.toLowerCase() == 'cardio') return 'Cardio';
+    return [exercise['primary_muscle_group'], type]
+        .where((part) => part != null && part.toString().isNotEmpty)
+        .join(' • ');
+  }
+
+  Future<void> _addExercise() => _exerciseDialog();
+
+  Future<void> _editExercise(Map<String, dynamic> exercise) =>
+      _exerciseDialog(exercise);
+
+  Future<void> _exerciseDialog([Map<String, dynamic>? exercise]) async {
+    final editing = exercise != null;
+    var name = (exercise?['name'] ?? '').toString();
+    var type = (exercise?['type'] ?? 'push').toString().toLowerCase();
+    if (!_types.contains(type)) type = 'push';
+    final originalGroup = (exercise?['primary_muscle_group'] ?? '').toString();
+    var muscle = originalGroup.isEmpty || originalGroup.toLowerCase() == 'heart'
+        ? 'back' : originalGroup;
+    final muscles = {..._muscles, muscle};
+    var saving = false;
+    String? error;
 
     await _showThemedDialog(
       context: context,
-      builder: (_) {
-        return StatefulBuilder(
-          builder: (context, setDialogState) {
-            return AlertDialog(
-              title: const Text("Add New Exercise"),
-              content: Column(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  TextField(
-                    controller: nameController,
-                    decoration: const InputDecoration(
-                      labelText: "Exercise Name",
-                    ),
-                  ),
-                  const SizedBox(height: 16),
-                  Row(
-                    children: [
-                      const Text("Muscle: "),
-                      const SizedBox(width: 16),
-                      DropdownButton<String>(
-                         dropdownColor: _ExerciseListUx.raised,
-                         style: const TextStyle(color: _ExerciseListUx.ink, fontSize: 16),
-                        value: primaryMuscleGroup,
-                        items: const [
-                          DropdownMenuItem(value: 'back', child: Text('Back')),
-                          DropdownMenuItem(value: 'chest', child: Text('Chest')),
-                          DropdownMenuItem(value: 'shoulders', child: Text('Shoulders')),
-                          DropdownMenuItem(value: 'arms', child: Text('Arms')),
-                          DropdownMenuItem(value: 'legs', child: Text('Legs')),
-                          DropdownMenuItem(value: 'core', child: Text('Core')),
-                        ],
-                        onChanged: (val) {
-                          if (val != null) {
-                            setDialogState(() => primaryMuscleGroup = val);
-                          }
-                        },
+      builder: (_) => StatefulBuilder(
+        builder: (context, setDialogState) {
+          Future<void> save() async {
+            if (saving) return;
+            final trimmed = name.trim();
+            if (trimmed.isEmpty) {
+              setDialogState(() => error = 'Enter an exercise name.');
+              return;
+            }
+            setDialogState(() {
+              saving = true;
+              error = null;
+            });
+            final group = type == 'cardio' ? 'heart' : muscle;
+            var created = false;
+            try {
+              if (exercise != null) {
+                // Keep type and muscle group consistent in a single update.
+                await supabase.from('exercises').update({
+                  'name': trimmed,
+                  'type': type,
+                  'primary_muscle_group': group,
+                }).eq('id', exercise['id'].toString());
+              } else {
+                final row = await _exerciseService.insertExerciseReturningRow(
+                  name: trimmed,
+                  primaryMuscleGroup: group,
+                  type: type,
+                  equipmentId: widget.equipmentId,
+                );
+                created = true;
+                if (_isRoutine) {
+                  await _exerciseService.addExerciseToRoutine(
+                    routineId: widget.equipmentId,
+                    exerciseId: row['id'].toString(),
+                  );
+                }
+              }
+            } catch (e) {
+              debugPrint('Exercise save failed: $e');
+              if (!created) {
+                if (context.mounted) {
+                  setDialogState(() {
+                    saving = false;
+                    error = e is PostgrestException
+                        ? 'Could not save exercise: ${e.message}'
+                        : 'Could not save exercise. Please try again.';
+                  });
+                }
+                return;
+              }
+              if (mounted) {
+                ScaffoldMessenger.of(this.context).showSnackBar(const SnackBar(
+                  content: Text('Exercise created. Could not add it to this routine.'),
+                ));
+              }
+            }
+            if (context.mounted) Navigator.pop(context);
+            if (mounted) await _loadExercises();
+          }
+
+          return AlertDialog(
+            scrollable: true,
+            title: Text(editing ? 'Edit Exercise' : 'Add New Exercise'),
+            content: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                TextFormField(
+                  initialValue: name,
+                  enabled: !saving,
+                  autofocus: editing,
+                  onChanged: (value) => name = value,
+                  decoration: const InputDecoration(labelText: 'Exercise Name'),
+                ),
+                const SizedBox(height: 16),
+                DropdownButtonFormField<String>(
+                  value: type,
+                  isExpanded: true,
+                  dropdownColor: _ExerciseListUx.raised,
+                  decoration: const InputDecoration(labelText: 'Exercise Type'),
+                  items: [
+                    for (final item in _types)
+                      DropdownMenuItem(
+                        value: item,
+                        child: Text(item[0].toUpperCase() + item.substring(1)),
                       ),
-                    ],
-                  ),
+                  ],
+                  onChanged: saving ? null : (value) {
+                    if (value == null) return;
+                    setDialogState(() {
+                      type = value;
+                      error = null;
+                    });
+                  },
+                ),
+                if (type != 'cardio') ...[
                   const SizedBox(height: 16),
-                  Row(
-                    children: [
-                      const Text("Type: "),
-                      const SizedBox(width: 16),
-                      DropdownButton<String>(
-                         dropdownColor: _ExerciseListUx.raised,
-                         style: const TextStyle(color: _ExerciseListUx.ink, fontSize: 16),
-                        value: type,
-                        items: const [
-                          DropdownMenuItem(value: 'push', child: Text('push')),
-                          DropdownMenuItem(value: 'pull', child: Text('pull')),
-                        ],
-                        onChanged: (val) {
-                          if (val != null) setDialogState(() => type = val);
-                        },
-                      ),
+                  DropdownButtonFormField<String>(
+                    value: muscle,
+                    isExpanded: true,
+                    dropdownColor: _ExerciseListUx.raised,
+                    decoration: const InputDecoration(labelText: 'Muscle Group'),
+                    items: [
+                      for (final item in muscles)
+                        DropdownMenuItem(
+                          value: item,
+                          child: Text(item[0].toUpperCase() + item.substring(1)),
+                        ),
                     ],
+                    onChanged: saving ? null : (value) {
+                      if (value != null) setDialogState(() => muscle = value);
+                    },
                   ),
                 ],
-              ),
-              actions: [
-                TextButton(
-                  onPressed: () => Navigator.pop(context),
-                  child: const Text("Cancel"),
-                ),
-                ElevatedButton(
-                  onPressed: () async {
-                    final name = nameController.text.trim();
-                    if (name.isEmpty) return;
-
-                    final created = await _exerciseService.insertExerciseReturningRow(
-                      name: name,
-                      primaryMuscleGroup: primaryMuscleGroup,
-                      type: type,
-                      equipmentId: widget.equipmentId,
-                    );
-
-                    if (_isRoutine) {
-                      final exId = (created['id'] ?? '').toString();
-                      if (exId.isNotEmpty) {
-                        await _exerciseService.addExerciseToRoutine(
-                          routineId: widget.equipmentId,
-                          exerciseId: exId,
-                        );
-                      }
-                    }
-
-                    if (!mounted) return;
-                    Navigator.pop(context);
-                    await _loadExercises();
-                  },
-                  child: const Text("Add"),
-                ),
+                if (error != null) ...[
+                  const SizedBox(height: 12),
+                  Text(error!, style: TextStyle(color: Theme.of(context).colorScheme.error)),
+                ],
               ],
-            );
-          },
-        );
-      },
+            ),
+            actions: [
+              TextButton(
+                onPressed: saving ? null : () => Navigator.pop(context),
+                child: const Text('Cancel'),
+              ),
+              ElevatedButton(
+                onPressed: saving ? null : save,
+                child: Text(saving ? 'Saving…' : editing ? 'Save' : 'Add'),
+              ),
+            ],
+          );
+        },
+      ),
     );
   }
 
@@ -567,15 +625,13 @@ class _ExerciseListPageState extends State<ExerciseListPage> {
                         itemBuilder: (context, i) {
                           final ex = selectable[i];
                           final name = (ex['name'] ?? '').toString();
-                          final mg = (ex['primary_muscle_group'] ?? '').toString();
-                          final type = (ex['type'] ?? '').toString();
                           final isSel = selected.contains(i);
 
                           return ListTile(
                             dense: true,
                             leading: Icon(isSel ? Icons.check_circle : Icons.circle_outlined),
                             title: Text(name),
-                            subtitle: Text("$mg • $type"),
+                            subtitle: Text(_exerciseSubtitle(ex)),
                             onTap: () => toggle(i),
                           );
                         },
@@ -677,88 +733,6 @@ class _ExerciseListPageState extends State<ExerciseListPage> {
     } else if (choice == 'existing') {
       await _addExistingExercisesToRoutine();
     }
-  }
-
-  Future<void> _editExercise(Map<String, dynamic> exercise) async {
-    final currentName = (exercise['name'] ?? '').toString();
-    final currentType = (exercise['type'] ?? 'push').toString().toLowerCase();
-
-    final controller = TextEditingController(text: currentName);
-    String selectedType = currentType == 'pull' ? 'pull' : 'push';
-
-    await _showThemedDialog(
-      context: context,
-      builder: (_) {
-        return StatefulBuilder(
-          builder: (context, setDialogState) {
-            return AlertDialog(
-              title: const Text("Edit Exercise"),
-              content: Column(
-                mainAxisSize: MainAxisSize.min,
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  TextField(
-                    controller: controller,
-                    autofocus: true,
-                    decoration: const InputDecoration(
-                      labelText: "Exercise Name",
-                      border: OutlineInputBorder(),
-                    ),
-                  ),
-                  const SizedBox(height: 16),
-                  DropdownButtonFormField<String>(
-                     dropdownColor: _ExerciseListUx.raised,
-                     style: const TextStyle(color: _ExerciseListUx.ink, fontSize: 16),
-                    value: selectedType,
-                    decoration: const InputDecoration(
-                      labelText: "Exercise Type",
-                      border: OutlineInputBorder(),
-                    ),
-                    items: const [
-                      DropdownMenuItem(value: 'push', child: Text('push')),
-                      DropdownMenuItem(value: 'pull', child: Text('pull')),
-                    ],
-                    onChanged: (val) {
-                      if (val == null) return;
-                      setDialogState(() => selectedType = val);
-                    },
-                  ),
-                ],
-              ),
-              actions: [
-                TextButton(
-                  onPressed: () => Navigator.pop(context),
-                  child: const Text("Cancel"),
-                ),
-                ElevatedButton(
-                  onPressed: () async {
-                    final newName = controller.text.trim();
-                    if (newName.isEmpty) return;
-
-                    final exerciseId = exercise['id'].toString();
-
-                    await _exerciseService.updateExerciseName(
-                      exerciseId: exerciseId,
-                      name: newName,
-                    );
-
-                    await _exerciseService.updateExerciseType(
-                      exerciseId: exerciseId,
-                      type: selectedType,
-                    );
-
-                    if (!mounted) return;
-                    Navigator.pop(context);
-                    await _loadExercises();
-                  },
-                  child: const Text("Save"),
-                ),
-              ],
-            );
-          },
-        );
-      },
-    );
   }
 
   Future<void> _moveExercise(Map<String, dynamic> exercise) async {
@@ -1153,7 +1127,7 @@ class _ExerciseListPageState extends State<ExerciseListPage> {
                               : null,
                         ),
                         subtitle: Text(
-                           "${exercise['primary_muscle_group']} • ${exercise['type']}",
+                           _exerciseSubtitle(exercise),
                            style: const TextStyle(color: _ExerciseListUx.muted),
                          ),
                         trailing: Row(

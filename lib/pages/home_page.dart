@@ -85,6 +85,8 @@ class HomePageState extends State<HomePage> with WidgetsBindingObserver {
   int _positionLookupGeneration = 0;
 
   int _lastSuggestedMinutes = 30;
+  int _cardioMinutes = 0;
+  Map<String, dynamic>? _cardioExercise;
 
   // Keeps individual exercise shuffles from repeating the same replacements
   // until every valid same-muscle replacement has been offered.
@@ -192,6 +194,11 @@ class HomePageState extends State<HomePage> with WidgetsBindingObserver {
   Map<String, dynamic> _routineToJson(SuggestedRoutine r) {
     return {
       'minutes': r.minutes,
+      if (_cardioMinutes > 0) ...{
+        'cardioMinutes': _cardioMinutes,
+        'cardioExercise': _cardioExercise,
+        'cardioOwner': supabase.auth.currentUser?.id,
+      },
       'dayType': r.dayType.name, // Stable workout type enum name
       'message': r.message,
       'exercises': r.exercises, // already List<Map<String,dynamic>>
@@ -254,7 +261,17 @@ class HomePageState extends State<HomePage> with WidgetsBindingObserver {
             await _suggestionService.enrichRoutineVideoAvailability(routine);
 
         if (!mounted) return;
-        setState(() => _suggestedRoutine = enrichedRoutine);
+        final savedCardio = decoded['cardioExercise'];
+        final duration = _numToInt(decoded['cardioMinutes']);
+        final uid = supabase.auth.currentUser?.id;
+        setState(() {
+          _suggestedRoutine = enrichedRoutine;
+          _cardioMinutes = uid != null && decoded['cardioOwner'] == uid && duration > 0
+              ? duration : 0;
+          _cardioExercise = _cardioMinutes > 0 && savedCardio is Map &&
+                  savedCardio['type'] == 'cardio'
+              ? Map<String, dynamic>.from(savedCardio) : null;
+        });
         await _refreshSuggestedExercisePositions();
         await _persistSuggestedRoutineToPrefs();
       }
@@ -1323,83 +1340,201 @@ class HomePageState extends State<HomePage> with WidgetsBindingObserver {
     }
   }
 
-  Future<void> _openSuggestRoutineDialog() async {
-    final minutesController = TextEditingController(
-      text: _lastSuggestedMinutes.toString(),
+  // Keep cardio independent of the strength service's ten-minute slots.
+  Future<Map<String, dynamic>?> _pickCardio({String? excludeId}) async {
+    final uid = supabase.auth.currentUser?.id;
+    if (uid == null) return null;
+    final profile = await supabase.from('profiles').select('active_gym_id')
+        .eq('id', uid).maybeSingle();
+    final gym = profile?['active_gym_id']?.toString() ?? '';
+    if (gym.isEmpty) return null;
+
+    final links = await supabase.from('equipment_gyms').select('equipment_id')
+        .eq('user_id', uid).eq('gym_id', gym);
+    final ids = links.map((row) => (row['equipment_id'] ?? '').toString().trim())
+        .where((id) => id.isNotEmpty).toSet();
+    if (ids.isEmpty) return null;
+    final equipment = await supabase.from('equipment').select('id, name')
+        .eq('user_id', uid).eq('kind', 'equipment').inFilter('id', ids.toList());
+    final names = {for (final item in equipment) item['id'].toString(): item['name']};
+    if (names.isEmpty) return null;
+    final rows = await supabase.from('exercises')
+        .select('id, name, type, primary_muscle_group, equipment_id, video_url, video_source_exercise_id')
+        .eq('user_id', uid).eq('type', 'cardio')
+        .inFilter('equipment_id', names.keys.toList());
+    final options = rows.where((row) => row['id'] != excludeId).toList();
+    if (options.isEmpty) return null;
+    options.shuffle();
+    final selected = options.first;
+    return {...selected, 'equipment_name': names[selected['equipment_id']]};
+  }
+
+  Future<void> _changeCardio() async {
+    if (_isSuggesting) return;
+    setState(() => _isSuggesting = true);
+    try {
+      final next = await _pickCardio(excludeId: _cardioExercise?['id']?.toString());
+      if (!mounted || _cardioMinutes == 0) return;
+      if (next == null) {
+        ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
+          content: Text('No other cardio exercises available at this gym.'),
+        ));
+        return;
+      }
+      setState(() => _cardioExercise = next);
+      await _persistSuggestedRoutineToPrefs();
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('Could not load cardio exercises. Try again.')),
+        );
+      }
+    } finally {
+      if (mounted) setState(() => _isSuggesting = false);
+    }
+  }
+
+  Widget _cardioSection() {
+    final ex = _cardioExercise;
+    final equipment = (ex?['equipment_name'] ?? '').toString().trim();
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        const Divider(height: 24),
+        Row(children: [
+          Icon(Icons.favorite_border, color: Theme.of(context).colorScheme.primary),
+          const SizedBox(width: 8),
+          Expanded(child: Text('Cardio', style: Theme.of(context).textTheme.titleMedium)),
+          Text('$_cardioMinutes min', style: const TextStyle(fontWeight: FontWeight.bold)),
+        ]),
+        ListTile(
+          contentPadding: EdgeInsets.zero,
+          leading: IconButton(
+            tooltip: ex == null ? 'Find cardio exercise' : 'Shuffle cardio',
+            icon: Icon(ex == null ? Icons.refresh : Icons.shuffle, size: 18),
+            onPressed: _isSuggesting ? null : _changeCardio,
+          ),
+          title: Text((ex?['name'] ?? 'Cardio of your choice').toString()),
+          subtitle: ex == null
+              ? const Text('Add a Cardio exercise at this gym, then tap refresh.')
+              : equipment.isEmpty ? null : Text(equipment),
+          trailing: ex == null ? null : const Text('Log'),
+          onTap: ex == null ? null : () => _openExerciseSessionFromSuggestion(ex),
+        ),
+      ],
     );
-    SuggestedDayTypeChoice choice = _defaultChoice;
+  }
+
+  Future<void> _openSuggestRoutineDialog() async {
+    final form = GlobalKey<FormState>();
+    var strength = _lastSuggestedMinutes.toString();
+    var cardio = _cardioMinutes > 0 ? _cardioMinutes.toString() : '';
+    var include = _cardioMinutes > 0;
+    var choice = _defaultChoice;
+
+    String? validateMinutes(String? value) =>
+        (int.tryParse(value?.trim() ?? '') ?? 0) > 0
+            ? null : 'Enter a positive whole number of minutes.';
 
     final res = await showDialog<_SuggestDialogResult>(
       context: context,
-      builder: (_) => AlertDialog(
-        title: const Text('Suggest routine'),
-        content: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            TextField(
-              controller: minutesController,
-              keyboardType: TextInputType.number,
-              decoration: const InputDecoration(
-                labelText: 'Workout length (minutes)',
-                hintText: 'e.g. 30',
-                border: OutlineInputBorder(),
-              ),
-            ),
-            const SizedBox(height: 12),
-            DropdownButtonFormField<SuggestedDayTypeChoice>(
-              value: choice,
-              decoration: const InputDecoration(
-                labelText: 'Type',
-                border: OutlineInputBorder(),
-              ),
-              items: SuggestedDayTypeChoice.values
-                  .where((c) => c != SuggestedDayTypeChoice.legsCore)
-                  .map(
-                    (c) => DropdownMenuItem(
-                      value: c,
-                      child: Text(_choiceLabel(c)),
+      builder: (_) => StatefulBuilder(builder: (dialog, update) {
+        final mainMinutes = int.tryParse(strength.trim()) ?? 0;
+        final extra = include ? int.tryParse(cardio.trim()) ?? 0 : 0;
+        return AlertDialog(
+          scrollable: true,
+          title: const Text('Suggest Balanced Workout'),
+          content: Form(
+            key: form,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                TextFormField(
+                  initialValue: strength,
+                  keyboardType: TextInputType.number,
+                  validator: validateMinutes,
+                  onChanged: (v) => update(() => strength = v),
+                  decoration: InputDecoration(
+                    labelText: include ? 'Strength (minutes)' : 'Workout length (minutes)',
+                    border: const OutlineInputBorder(),
+                  ),
+                ),
+                const SizedBox(height: 12),
+                DropdownButtonFormField<SuggestedDayTypeChoice>(
+                  value: choice,
+                  isExpanded: true,
+                  decoration: const InputDecoration(
+                    labelText: 'Type',
+                    border: OutlineInputBorder(),
+                  ),
+                  items: [
+                    for (final c in SuggestedDayTypeChoice.values)
+                      if (c != SuggestedDayTypeChoice.legsCore)
+                        DropdownMenuItem(value: c, child: Text(_choiceLabel(c))),
+                  ],
+                  onChanged: (v) {
+                    if (v != null) choice = v;
+                  },
+                ),
+                CheckboxListTile(
+                  contentPadding: EdgeInsets.zero,
+                  controlAffinity: ListTileControlAffinity.leading,
+                  title: const Text('Include cardio'),
+                  value: include,
+                  onChanged: (v) => update(() => include = v ?? false),
+                ),
+                if (include) ...[
+                  TextFormField(
+                    initialValue: cardio,
+                    keyboardType: TextInputType.number,
+                    validator: validateMinutes,
+                    onChanged: (v) => update(() => cardio = v),
+                    decoration: const InputDecoration(
+                      labelText: 'Cardio (minutes)',
+                      hintText: 'e.g. 10',
+                      border: OutlineInputBorder(),
                     ),
-                  )
-                  .toList(),
-              onChanged: (v) {
-                if (v == null) return;
-                choice = v;
+                  ),
+                  if (mainMinutes > 0 && extra > 0)
+                    Padding(
+                      padding: const EdgeInsets.only(top: 12),
+                      child: Text('${mainMinutes + extra} min total'),
+                    ),
+                ],
+              ],
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(dialog),
+              child: const Text('Cancel'),
+            ),
+            ElevatedButton(
+              onPressed: () {
+                if (form.currentState?.validate() != true) return;
+                Navigator.pop(dialog, _SuggestDialogResult(
+                  minutes: mainMinutes, cardioMinutes: extra, choice: choice,
+                ));
               },
+              child: const Text('Suggest'),
             ),
           ],
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(context),
-            child: const Text('Cancel'),
-          ),
-          ElevatedButton(
-            onPressed: () {
-              final m = int.tryParse(minutesController.text.trim());
-              if (m == null || m <= 0) return;
-              Navigator.pop(
-                context,
-                _SuggestDialogResult(minutes: m, choice: choice),
-              );
-            },
-            child: const Text('Suggest'),
-          ),
-        ],
-      ),
+        );
+      }),
     );
 
-    if (res == null) return;
+    if (res == null || !mounted) return;
     _lastSuggestedMinutes = res.minutes;
-    await _persistSuggestedRoutineToPrefs();
-
     await _buildSuggestedRoutine(
       minutes: res.minutes,
+      cardioMinutes: res.cardioMinutes,
       choice: res.choice,
       randomize: false,
     );
   }
 
   Future<void> _buildSuggestedRoutine({
+    required int cardioMinutes,
     required int minutes,
     required SuggestedDayTypeChoice choice,
     required bool randomize,
@@ -1422,8 +1557,24 @@ class HomePageState extends State<HomePage> with WidgetsBindingObserver {
           await _suggestionService.enrichRoutineVideoAvailability(routine);
 
       if (!mounted) return;
+      Map<String, dynamic>? cardio;
+      if (cardioMinutes > 0) {
+        try {
+          cardio = await _pickCardio();
+        } catch (e) {
+          if (!mounted) return;
+          ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
+            content: Text('Could not load cardio exercises. Tap refresh to retry.'),
+          ));
+        }
+      }
+      if (!mounted) return;
       _individualRandomizeHistoryBySlot.clear();
-      setState(() => _suggestedRoutine = enrichedRoutine);
+      setState(() {
+        _suggestedRoutine = enrichedRoutine;
+        _cardioMinutes = cardioMinutes;
+        _cardioExercise = cardio;
+      });
       await _refreshSuggestedExercisePositions();
 
       // ✅ Persist after any change
@@ -1526,6 +1677,8 @@ class HomePageState extends State<HomePage> with WidgetsBindingObserver {
     if (!mounted) return;
     setState(() {
       _suggestedRoutine = null;
+      _cardioMinutes = 0;
+      _cardioExercise = null;
       _lastCompletedPositionByExercise.clear();
     });
     ++_positionLookupGeneration;
@@ -1590,7 +1743,7 @@ class HomePageState extends State<HomePage> with WidgetsBindingObserver {
                 ),
                 IconButton(
                   tooltip: 'Clear',
-                  onPressed: _confirmAndClearSuggestedRoutine,
+                  onPressed: _isSuggesting ? null : _confirmAndClearSuggestedRoutine,
                   icon: const Icon(Icons.close),
                 ),
               ],
@@ -1613,13 +1766,20 @@ class HomePageState extends State<HomePage> with WidgetsBindingObserver {
                   ),
                 ),
                 const SizedBox(width: 10),
-                Text(
-                  '${s.minutes} min • $exCount exercise${exCount == 1 ? '' : 's'}',
-                  style: Theme.of(context).textTheme.bodySmall,
+                Expanded(
+                  child: Text(
+                    _cardioMinutes > 0
+                        ? '${s.minutes + _cardioMinutes} min total'
+                        : '${s.minutes} min • $exCount exercise${exCount == 1 ? '' : 's'}',
+                    style: Theme.of(context).textTheme.bodySmall,
+                  ),
                 ),
               ],
             ),
             const SizedBox(height: 10),
+            if (_cardioMinutes > 0)
+              Text('Strength • ${s.minutes} min • $exCount exercise${exCount == 1 ? '' : 's'}',
+                  style: Theme.of(context).textTheme.titleSmall),
             if (s.exercises.isEmpty)
               Text(s.message ?? 'No suggestions available.')
             else
@@ -1713,6 +1873,7 @@ class HomePageState extends State<HomePage> with WidgetsBindingObserver {
                   ),
                 );
               }),
+            if (_cardioMinutes > 0) _cardioSection(),
           ],
         ),
       ),
@@ -2086,5 +2247,11 @@ class _SuggestDialogResult {
   final int minutes;
   final SuggestedDayTypeChoice choice;
 
-  _SuggestDialogResult({required this.minutes, required this.choice});
+  final int cardioMinutes;
+
+  _SuggestDialogResult({
+    required this.minutes,
+    required this.choice,
+    required this.cardioMinutes,
+  });
 }
